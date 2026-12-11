@@ -166,6 +166,7 @@ def fetch_free_rss_news(query: str, days_back: int = 5) -> tuple[list[str], list
     cutoff = datetime.now() - timedelta(days=days_back)
     display_articles = []
     clean_texts = []
+    pub_times = []
 
     google_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
     general_feeds = [
@@ -208,9 +209,17 @@ def fetch_free_rss_news(query: str, days_back: int = 5) -> tuple[list[str], list
                 # dedup has to match against the headline alone, not the full
                 # title (which includes the " - Source" suffix the summary
                 # doesn't replicate), or "Title — Title  Source" slips through.
-                headline = title.rsplit(" - ", 1)[0]
+                headline, _, title_source = title.rpartition(" - ")
+                if not headline:
+                    headline, title_source = title, ""
                 if summary.lower().startswith(headline.lower()):
                     summary = summary[len(headline):].strip()
+                # What's left of a Google News summary is often just the
+                # outlet's name, which the title already ends with — that
+                # produced "... - Yahoo Finance — Yahoo Finance" in the app
+                # (QA report #1, M-05).
+                if title_source and summary.lower() == title_source.strip().lower():
+                    summary = ""
                 summary = summary[:250]
                 full_text = f"{title} {summary}"
 
@@ -220,10 +229,25 @@ def fetch_free_rss_news(query: str, days_back: int = 5) -> tuple[list[str], list
                 date_str = entry.get("published", "recent")
                 source = "Google News" if "news.google.com" in url else ("BBC" if "bbc" in url else "Yahoo")
 
-                display_articles.append(f"[{date_str}] {source}: {title} — {summary}")
-                clean_texts.append(full_text)
+                display_articles.append(
+                    f"[{date_str}] {source}: {title} — {summary}" if summary
+                    else f"[{date_str}] {source}: {title}"
+                )
+                clean_texts.append(full_text.strip())
+                pub_times.append(pub_time)
             except Exception:
                 continue
+
+    # Newest first, so the app's News tab leads with the latest story
+    # (QA report #1, S-03). Undated items go last; sorted() is stable, so
+    # ties keep their feed order.
+    order = sorted(
+        range(len(display_articles)),
+        key=lambda i: pub_times[i] or datetime.min,
+        reverse=True,
+    )
+    display_articles = [display_articles[i] for i in order]
+    clean_texts = [clean_texts[i] for i in order]
 
     seen = set()
     unique_display = []
@@ -955,6 +979,22 @@ RISK_PROFILE_SCHEMA = {
 }
 
 
+def _describe_range_position(price: dict) -> str | None:
+    low = price.get("fifty_two_week_low")
+    high = price.get("fifty_two_week_high")
+    current = price.get("price")
+    if low is None or high is None or current is None or high <= low:
+        return None
+    pct = max(0.0, min(1.0, (current - low) / (high - low))) * 100
+    if pct >= 80:
+        where = "near the 52-week high"
+    elif pct <= 20:
+        where = "near the 52-week low"
+    else:
+        where = "mid-range"
+    return f"Position in 52-week range: {pct:.0f}% of the way from low to high ({where})"
+
+
 def _build_risk_prompt(query: str, news: list[str], sentiment: dict, sec_filings: list[str],
                         pm: list[str], price: dict | None, stocktwits: dict,
                         macro: list[str], reddit: list[str], wiki: dict | None,
@@ -976,6 +1016,12 @@ def _build_risk_prompt(query: str, news: list[str], sentiment: dict, sec_filings
             f"Day change: {price['day_change_pct']}% | 30-day volatility: {price['thirty_day_volatility_pct']}% | "
             f"52-week range: {price['fifty_two_week_low']}–{price['fifty_two_week_high']}"
         )
+        # Spell out where the price sits in its range so the model doesn't
+        # have to work it out (it once called 344.39 in a 243.42–360.83
+        # range "near the 52-week low" — QA report #1, M-01).
+        range_note = _describe_range_position(price)
+        if range_note:
+            price_text += f" | {range_note}"
     else:
         price_text = "(no price data — symbol unresolvable, e.g. private company, industry theme, or unlisted asset)"
 
@@ -1187,7 +1233,7 @@ _QUANT_WEIGHTS = {
 
 
 def compute_quant_risk_score(sentiment: dict, price: dict | None, stocktwits: dict) -> dict:
-    """Returns {"score": int 0-100, "components": {...}} — components lists
+    """Returns {"score": int 0-100 or None, "components": {...}} — components lists
     which sub-scores were actually used, for transparency/debugging (not
     currently surfaced to the app, but useful for tuning the weights later
     once real outcomes can be checked against them).
@@ -1228,8 +1274,10 @@ def compute_quant_risk_score(sentiment: dict, price: dict | None, stocktwits: di
 
     if not contributions:
         # No usable signal at all (e.g. an unresolvable query with zero
-        # news) — genuinely nothing to compute from, not a bug.
-        return {"score": 50, "components": {}}
+        # news). Returning a mid-scale 50 here read as a real "medium risk"
+        # score for made-up names (QA report #1, M-03), so return None and
+        # let the app say nothing was found.
+        return {"score": None, "components": {}}
 
     total_weight = sum(_QUANT_WEIGHTS[k] for k in contributions)
     weighted_sum = sum(_QUANT_WEIGHTS[k] * v for k, v in contributions.items())
@@ -1341,7 +1389,10 @@ def run_analysis(query: str) -> dict:
         "sentiment": sentiment,
         "risk_score": quant["score"],
         "key_drivers": parsed["key_drivers"],
-        "sentiment_label": parsed["sentiment_label"] or sentiment["label"],
+        # Same label the detail screen shows (the VADER one), so the batch
+        # list and the detail page can't disagree (QA report #1, M-02).
+        "sentiment_label": sentiment["label"] or parsed["sentiment_label"],
+        "no_match": quant["score"] is None,
         "action": parsed["action"],
         "action_note": parsed["action_note"],
         "data_quality_note": parsed["data_quality_note"],
