@@ -168,7 +168,10 @@ def fetch_free_rss_news(query: str, days_back: int = 5) -> tuple[list[str], list
     clean_texts = []
     pub_times = []
 
-    google_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+    # A bare theme word like "Energy" matches sports and health stories, so
+    # anchor theme searches to markets coverage (QA report #2, M-06).
+    search_q = f"{query} sector stocks OR industry OR markets" if _looks_like_theme(query) else query
+    google_url = f"https://news.google.com/rss/search?q={quote_plus(search_q)}&hl=en-US&gl=US&ceid=US:en"
     general_feeds = [
         "https://feeds.bbci.co.uk/news/business/rss.xml",
         "https://finance.yahoo.com/news/rssindex",
@@ -995,10 +998,36 @@ def _describe_range_position(price: dict) -> str | None:
     return f"Position in 52-week range: {pct:.0f}% of the way from low to high ({where})"
 
 
+def _score_consistency_note(score: int | None) -> str:
+    """The app shows the deterministic quant score, not the model's own, so
+    the model's wording has to agree with it. Without this the text called
+    TSLA 'elevated downside risk' under a green 28 while AAPL got 31 with
+    'stable' (QA report #2, M-01).
+    """
+    if score is None:
+        return ""
+    if score < 35:
+        band = "LOW"
+    elif score < 55:
+        band = "MODERATE"
+    elif score < 70:
+        band = "ELEVATED"
+    else:
+        band = "HIGH"
+    return (
+        "\n=== DISPLAYED RISK SCORE ===\n"
+        f"The app will show this target's risk score as {score}/100 (higher = riskier), "
+        f"which is a {band} reading. Write action_note and key_drivers so they agree with that reading: "
+        "do not describe the risk as elevated or high when the score is low, and do not call it stable "
+        "or low-risk when the score is high. Mention specific risks as things to watch, "
+        "in proportion to the score, rather than as the headline.\n"
+    )
+
+
 def _build_risk_prompt(query: str, news: list[str], sentiment: dict, sec_filings: list[str],
                         pm: list[str], price: dict | None, stocktwits: dict,
                         macro: list[str], reddit: list[str], wiki: dict | None,
-                        live_search_directive: str = "") -> str:
+                        live_search_directive: str = "", quant_score: int | None = None) -> str:
     """Builds the exact prompt handed to an LLM for risk scoring. Shared
     between Grok (the primary model) and Claude (the quiet cross-check in
     cross_check_with_claude) so both models are judged on identical input.
@@ -1084,13 +1113,14 @@ Breakdown: {sentiment['positive']} positive | {sentiment['negative']} negative |
 
 === FRED MACRO INDICATORS (broad economic backdrop, not target-specific) ===
 {macro_text}
-"""
+{_score_consistency_note(quant_score)}"""
     return prompt
 
 
 def get_grok_risk_profile(query: str, news: list[str], sentiment: dict, sec_filings: list[str],
                            pm: list[str], price: dict | None, stocktwits: dict,
-                           macro: list[str], reddit: list[str], wiki: dict | None) -> tuple[str, list[str]]:
+                           macro: list[str], reddit: list[str], wiki: dict | None,
+                           quant_score: int | None = None) -> tuple[str, list[str]]:
     """Returns (profile_text, live_source_urls). live_source_urls is empty
     when live search is disabled, unavailable, or found nothing to cite.
     """
@@ -1117,7 +1147,7 @@ domain or inventing figures.
 """
 
     prompt = _build_risk_prompt(query, news, sentiment, sec_filings, pm, price, stocktwits,
-                                 macro, reddit, wiki, live_search_directive)
+                                 macro, reddit, wiki, live_search_directive, quant_score)
 
     if ENABLE_LIVE_SEARCH:
         try:
@@ -1355,8 +1385,12 @@ def run_analysis(query: str) -> dict:
     reddit = fetch_reddit_mentions(query)
     wiki = fetch_wikipedia_attention(query)
 
+    # Compute the deterministic score first so the model's wording can be
+    # told what the app will display (QA report #2, M-01).
+    quant = compute_quant_risk_score(sentiment, price, stocktwits)
+
     profile_text, live_sources = get_grok_risk_profile(
-        query, news, sentiment, sec, pm, price, stocktwits, macro, reddit, wiki
+        query, news, sentiment, sec, pm, price, stocktwits, macro, reddit, wiki, quant["score"]
     )
     parsed = parse_profile_text(profile_text)
 
@@ -1364,8 +1398,6 @@ def run_analysis(query: str) -> dict:
     # not Grok's self-reported one — same inputs always produce the same
     # score. Grok/Claude's own numbers still get computed (see cross-check
     # below) purely as an internal QA signal, never shown to users.
-    quant = compute_quant_risk_score(sentiment, price, stocktwits)
-
     if ANTHROPIC_API_KEY:
         threading.Thread(
             target=cross_check_with_claude,
